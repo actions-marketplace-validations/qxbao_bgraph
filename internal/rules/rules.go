@@ -80,6 +80,12 @@ type Dynamic struct {
 	Reason      string
 }
 
+// RubyAutoload declares Ruby files reached through ordinary constant lookup or modeled loads.
+type RubyAutoload struct {
+	Paths  []*glob.Pattern
+	Reason string
+}
+
 // Config keys a [[config]] may replace, by kind.
 var (
 	AliasKeys       = []string{"alias", "moduleNameMapper"}
@@ -93,10 +99,125 @@ var ConfigKeys = slices.Concat(AliasKeys, TestPatternKeys, ProjectKeys)
 // Options holds the optional knobs.
 type Options struct {
 	MaxChanged int
+	// NestedGlobalInputs: NestedGlobalFull (default) or NestedGlobalSubtree (docs/configuration.md, [options]).
+	NestedGlobalInputs string
+	// Order: OrderAlpha (default) or OrderFailFast ([options] order).
+	Order string
+	// StripCoverage: strip repo-wide coverage gates (--no-cov, --coverage=false) on narrowed non-full plans.
+	StripCoverage bool
+	// RustRunner: "", RustRunnerAuto, RustRunnerCargo or RustRunnerNextest.
+	RustRunner string
+	// PythonLauncher: "", PythonLauncherPython, PythonLauncherUV or PythonLauncherPoetry.
+	PythonLauncher string
 }
 
+// Values of [options] order and --order.
+const (
+	OrderAlpha    = "alpha"
+	OrderFailFast = "fail-fast"
+)
+
+// NormalizeOrder validates and canonicalizes a test ordering mode ("", "alpha", "fail-fast", or "fail_fast").
+func NormalizeOrder(s string) (string, bool) {
+	switch strings.TrimSpace(s) {
+	case "":
+		return "", true
+	case OrderAlpha:
+		return OrderAlpha, true
+	case OrderFailFast, "fail_fast":
+		return OrderFailFast, true
+	}
+	return "", false
+}
+
+// TestOrder returns the configured test ordering mode (OrderAlpha when f is nil or unset).
+func (f *File) TestOrder() string {
+	if f == nil || f.Options.Order == "" {
+		return OrderAlpha
+	}
+	return f.Options.Order
+}
+
+// Values of [options] nested_global_inputs.
+const (
+	// NestedGlobalFull: a file of the global widening table selects the full suite wherever it lies (default).
+	NestedGlobalFull = "full"
+	// NestedGlobalSubtree: a global input below the repository root (except CI definitions) widens only to the subtree of its
+	// project or directory (narrowing: see docs/configuration.md).
+	NestedGlobalSubtree = "subtree"
+)
+
+// Values of [options] rust_runner.
+const (
+	RustRunnerAuto    = "auto"
+	RustRunnerCargo   = "cargo"
+	RustRunnerNextest = "nextest"
+)
+
+// Values of [options] python_launcher and [runner_launcher].
+const (
+	PythonLauncherPython = "python"
+	PythonLauncherUV     = "uv"
+	PythonLauncherPoetry = "poetry"
+)
+
+// NestedGlobal returns the configured nested_global_inputs mode (NestedGlobalFull when f is nil or the key is not set).
+func (f *File) NestedGlobal() string {
+	if f == nil || f.Options.NestedGlobalInputs == "" {
+		return NestedGlobalFull
+	}
+	return f.Options.NestedGlobalInputs
+}
+
+// StripCoverage returns the configured [options] strip_coverage setting (false when f is nil or unset).
+func (f *File) StripCoverage() bool {
+	return f != nil && f.Options.StripCoverage
+}
+
+// RustRunner returns the configured [options] rust_runner ("" when f is nil or the key is not set).
+func (f *File) RustRunner() string {
+	if f == nil {
+		return ""
+	}
+	return f.Options.RustRunner
+}
+
+// PythonLauncher returns the configured [options] python_launcher ("" when f is nil or the key is not set).
+func (f *File) PythonLauncher() string {
+	if f == nil {
+		return ""
+	}
+	return f.Options.PythonLauncher
+}
+
+// Index is the [index] table.
+type Index struct {
+	// Exclude: files that are not analyzed (vendored third-party trees...). They stay in the trees as plain leaf files: imports of
+	// analyzed files still resolve to them and their changes still reach those importers, but they contribute no project, test
+	// unit, import or unresolved import, and a changed excluded file that no analyzed file depends on selects nothing.
+	Exclude    []*glob.Pattern
+	RawExclude []string
+	Reason     string
+}
+
+// Excluded reports whether p matches [index] exclude (false when f is nil).
+func (f *File) Excluded(p string) bool {
+	if f == nil {
+		return false
+	}
+	for _, g := range f.Index.Exclude {
+		if g.Match(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasExclude reports whether [index] exclude lists at least one pattern.
+func (f *File) HasExclude() bool { return f != nil && len(f.Index.Exclude) > 0 }
+
 // DynamicEcosystems are the ecosystems with a dynamic layer (docs/dynamic-layer.md).
-var DynamicEcosystems = []string{"python", "node", "jvm", "dotnet", "ruby", "php", "go"}
+var DynamicEcosystems = []string{"python", "node", "jvm", "dotnet", "ruby", "php", "go", "rust", "dart", "elixir"}
 
 // DynamicLayer is the [dynamic_layer] table: the dynamic layer (docs/dynamic-layer.md), off by default. It is a table of its own,
 // not [dynamic], because [[dynamic]] is already the array of dynamic-import declarations and TOML cannot hold both.
@@ -119,21 +240,166 @@ type DynamicLayer struct {
 	// Go: the go command used by `bgraph record` and, at selection time, for the Go environment fingerprint (same rules as
 	// Python). Empty: "go".
 	Go string
+	// Cargo: the cargo command used by `bgraph record` and, at selection time, for the Rust environment fingerprint (same rules
+	// as Python). Empty: "cargo".
+	Cargo string
+	// Dart: the dart executable used by `bgraph record --eco dart`, the Dart environment fingerprint, and the compile check
+	// (same rules as Python). Empty: "dart".
+	Dart string
+	// Flutter: the flutter executable used by `bgraph record --eco dart` and the environment fingerprint for Flutter packages
+	// (same rules as Python). Empty: "flutter".
+	Flutter string
+	// Elixir: the elixir executable used by `bgraph record --eco elixir`, the Elixir environment fingerprint, and
+	// Code.string_to_quoted/2 AST verification (same rules as Python). Empty: "elixir".
+	Elixir string
 	// TrustNativeEnv: native extension modules installed in the environment (not CPython's own) do not make a record
 	// incomplete; the environment fingerprint covers their versions.
 	TrustNativeEnv bool
 }
 
+// Precision is the [precision] table: optional static-analysis precision knobs (docs/configuration.md).
+type Precision struct {
+	// SemanticNoop enables the pure-Go fail-closed semantic no-op diff filter, which skips modified
+	// source/test files proven to have only comment or formatting changes. Off by default (opt-in via
+	// bgraph.toml [precision] semantic_noop = true or CLI --skip-noop).
+	SemanticNoop bool
+	// IgnoreLineShifts lets the semantic no-op diff filter skip comment/formatting-only edits even when token
+	// line numbers shift. Off by default to protect tests that assert stack-trace line numbers (runtime.Caller,
+	// Rust line!(), JS Error.stack).
+	IgnoreLineShifts bool
+	// BarrelNarrowing lets JS/TS pure re-export barrels narrow runtime named imports directly to their leaf
+	// modules even when package.json does not declare "sideEffects": false. Pure type-only imports narrow safely
+	// without this setting. Off by default.
+	BarrelNarrowing bool
+}
+
+// SemanticNoop reports whether [precision] semantic_noop is enabled (false when f is nil).
+func (f *File) SemanticNoop() bool { return f != nil && f.Precision.SemanticNoop }
+
+// IgnoreLineShifts reports whether [precision] ignore_line_shifts is enabled (false when f is nil).
+func (f *File) IgnoreLineShifts() bool { return f != nil && f.Precision.IgnoreLineShifts }
+
+// BarrelNarrowing reports whether [precision] barrel_narrowing is enabled (false when f is nil).
+func (f *File) BarrelNarrowing() bool { return f != nil && f.Precision.BarrelNarrowing }
+
 // File is the validated content of bgraph.toml.
 type File struct {
-	Rules     []Rule
-	Generated []Generated
-	Configs   []Config
-	Dynamics  []Dynamic
-	Options   Options
-	Dynamic   DynamicLayer // [dynamic_layer]
-	Lockfile  Lockfile     // [lockfile]
-	Path      string       // path of the file read; empty if there is no file
+	Rules        []Rule
+	Generated    []Generated
+	Configs      []Config
+	Dynamics     []Dynamic
+	RubyAutoload []RubyAutoload
+	Options      Options
+	Index        Index        // [index]
+	Dynamic      DynamicLayer // [dynamic_layer]
+	Lockfile     Lockfile     // [lockfile]
+	Precision    Precision    // [precision]
+	// RunnerArgs, RunnerEnv and RunnerLauncher: [runner_args], [runner_env] and [runner_launcher], by "<runner>" or
+	// "<runner>@<project directory>" (see bgraph.Options.RunnerArgs).
+	RunnerArgs     map[string][]string
+	RunnerEnv      map[string][]string
+	RunnerLauncher map[string]string
+	Path           string // path of the file read; empty if there is no file
+}
+
+// RunnerLauncherTable returns [runner_launcher] (nil when f is nil).
+func (f *File) RunnerLauncherTable() map[string]string {
+	if f == nil {
+		return nil
+	}
+	return f.RunnerLauncher
+}
+
+// RunnerArgsTable returns [runner_args] (nil when f is nil).
+func (f *File) RunnerArgsTable() map[string][]string {
+	if f == nil {
+		return nil
+	}
+	return f.RunnerArgs
+}
+
+// RunnerEnvTable returns [runner_env] (nil when f is nil).
+func (f *File) RunnerEnvTable() map[string][]string {
+	if f == nil {
+		return nil
+	}
+	return f.RunnerEnv
+}
+
+var (
+	runnerNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+	envNameRe    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+)
+
+// ValidRunnerName reports whether s is a runner name (go, pytest, node-test...).
+func ValidRunnerName(s string) bool { return runnerNameRe.MatchString(s) }
+
+// ValidEnvEntry reports whether e is KEY=VALUE with a valid variable name.
+func ValidEnvEntry(e string) bool {
+	k, _, ok := strings.Cut(e, "=")
+	return ok && envNameRe.MatchString(k)
+}
+
+// NormRunnerProject normalizes the project directory of a "<runner>@<project>" key: repo-relative, forward slashes, no "./" prefix
+// nor trailing slash, "." for the root. "" when p is not such a directory (absolute, backslash, "..", empty).
+func NormRunnerProject(p string) string {
+	if p == "" || strings.Contains(p, "\\") || path.IsAbs(p) || (len(p) > 1 && p[1] == ':') {
+		return ""
+	}
+	c := path.Clean(p)
+	if c == ".." || strings.HasPrefix(c, "../") {
+		return ""
+	}
+	return c
+}
+
+// parseRunnerTable validates a [runner_args] / [runner_env] table.
+func parseRunnerTable(name, table string, m map[string][]string, env bool) (map[string][]string, error) {
+	if len(m) == 0 {
+		return nil, nil
+	}
+	out := make(map[string][]string, len(m))
+	for k, v := range m {
+		run, proj, at := strings.Cut(k, "@")
+		if !ValidRunnerName(run) || at && NormRunnerProject(proj) == "" {
+			return nil, fmt.Errorf("%s: %s: invalid key %q (want <runner> or <runner>@<project directory>)", name, table, k)
+		}
+		if at {
+			k = run + "@" + NormRunnerProject(proj)
+		}
+		for _, e := range v {
+			if env && !ValidEnvEntry(e) {
+				return nil, fmt.Errorf("%s: %s.%s: %q is not KEY=VALUE", name, table, k, e)
+			}
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
+// parseRunnerLauncherTable validates a [runner_launcher] table ("<runner>" or "<runner>@<project>" -> "python" | "uv" | "poetry").
+func parseRunnerLauncherTable(name string, m map[string]string) (map[string]string, error) {
+	if len(m) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		run, proj, at := strings.Cut(k, "@")
+		if !ValidRunnerName(run) || at && NormRunnerProject(proj) == "" {
+			return nil, fmt.Errorf("%s: runner_launcher: invalid key %q (want <runner> or <runner>@<project directory>)", name, k)
+		}
+		if at {
+			k = run + "@" + NormRunnerProject(proj)
+		}
+		switch v {
+		case PythonLauncherPython, PythonLauncherUV, PythonLauncherPoetry:
+		default:
+			return nil, fmt.Errorf("%s: runner_launcher.%s: %q is not a launcher (%q, %q or %q)",
+				name, k, v, PythonLauncherPython, PythonLauncherUV, PythonLauncherPoetry)
+		}
+		out[k] = v
+	}
+	return out, nil
 }
 
 // Lockfile levels (docs/lockfiles.md).
@@ -185,9 +451,22 @@ type rawFile struct {
 		SysPathOnly bool     `toml:"sys_path_only"`
 		Reason      string   `toml:"reason"`
 	} `toml:"dynamic"`
+	RubyAutoload []struct {
+		Paths  []string `toml:"paths"`
+		Reason string   `toml:"reason"`
+	} `toml:"ruby_autoload"`
 	Options struct {
-		MaxChanged *int64 `toml:"max_changed"`
+		MaxChanged         *int64 `toml:"max_changed"`
+		NestedGlobalInputs string `toml:"nested_global_inputs"`
+		Order              string `toml:"order"`
+		StripCoverage      *bool  `toml:"strip_coverage"`
+		RustRunner         string `toml:"rust_runner"`
+		PythonLauncher     string `toml:"python_launcher"`
 	} `toml:"options"`
+	Index struct {
+		Exclude []string `toml:"exclude"`
+		Reason  string   `toml:"reason"`
+	} `toml:"index"`
 	DynamicLayer struct {
 		Ecosystems     []string `toml:"ecosystems"`
 		Python         string   `toml:"python"`
@@ -195,11 +474,23 @@ type rawFile struct {
 		Ruby           string   `toml:"ruby"`
 		PHP            string   `toml:"php"`
 		Go             string   `toml:"go"`
+		Cargo          string   `toml:"cargo"`
+		Dart           string   `toml:"dart"`
+		Flutter        string   `toml:"flutter"`
+		Elixir         string   `toml:"elixir"`
 		TrustNativeEnv bool     `toml:"trust_native_env"`
 	} `toml:"dynamic_layer"`
 	Lockfile struct {
 		Level string `toml:"level"`
 	} `toml:"lockfile"`
+	Precision struct {
+		SemanticNoop     bool `toml:"semantic_noop"`
+		IgnoreLineShifts bool `toml:"ignore_line_shifts"`
+		BarrelNarrowing  bool `toml:"barrel_narrowing"`
+	} `toml:"precision"`
+	RunnerArgs     map[string][]string `toml:"runner_args"`
+	RunnerEnv      map[string][]string `toml:"runner_env"`
+	RunnerLauncher map[string]string   `toml:"runner_launcher"`
 }
 
 // Load reads <root>/bgraph.toml. No file → an empty File with defaults, no error.
@@ -407,11 +698,92 @@ func Parse(name string, data []byte) (*File, error) {
 		f.Dynamics = append(f.Dynamics, out)
 	}
 
+	for i, a := range raw.RubyAutoload {
+		at := fmt.Sprintf("%s: ruby_autoload[%d]", name, i)
+		if len(a.Paths) == 0 || strings.TrimSpace(a.Reason) == "" {
+			return nil, fmt.Errorf("%s: 'paths' and 'reason' are required", at)
+		}
+		out := RubyAutoload{Reason: a.Reason}
+		for _, g := range a.Paths {
+			if strings.TrimSpace(g) == "" {
+				return nil, fmt.Errorf("%s.paths: empty glob", at)
+			}
+			p, err := glob.Compile(g)
+			if err != nil {
+				return nil, fmt.Errorf("%s.paths: %w", at, err)
+			}
+			out.Paths = append(out.Paths, p)
+		}
+		f.RubyAutoload = append(f.RubyAutoload, out)
+	}
+
 	if m := raw.Options.MaxChanged; m != nil {
 		if *m < 1 {
 			return nil, fmt.Errorf("%s: options.max_changed: must be ≥ 1 (got %d)", name, *m)
 		}
 		f.Options.MaxChanged = int(*m)
+	}
+	switch v := raw.Options.NestedGlobalInputs; v {
+	case "", NestedGlobalFull, NestedGlobalSubtree:
+		f.Options.NestedGlobalInputs = v
+	default:
+		return nil, fmt.Errorf("%s: options.nested_global_inputs: %q is not a mode (%q or %q)", name, v, NestedGlobalFull, NestedGlobalSubtree)
+	}
+	if ord, ok := NormalizeOrder(raw.Options.Order); ok {
+		f.Options.Order = ord
+	} else {
+		return nil, fmt.Errorf("%s: options.order: %q is not an order (%q or %q)", name, raw.Options.Order, OrderAlpha, OrderFailFast)
+	}
+	if sc := raw.Options.StripCoverage; sc != nil {
+		f.Options.StripCoverage = *sc
+	}
+	switch v := raw.Options.RustRunner; v {
+	case "", RustRunnerAuto, RustRunnerCargo, RustRunnerNextest:
+		f.Options.RustRunner = v
+	default:
+		return nil, fmt.Errorf("%s: options.rust_runner: %q is not a runner (%q, %q or %q)", name, v, RustRunnerAuto, RustRunnerCargo, RustRunnerNextest)
+	}
+	switch v := raw.Options.PythonLauncher; v {
+	case "", PythonLauncherPython, PythonLauncherUV, PythonLauncherPoetry:
+		f.Options.PythonLauncher = v
+	default:
+		return nil, fmt.Errorf("%s: options.python_launcher: %q is not a launcher (%q, %q or %q)", name, v, PythonLauncherPython, PythonLauncherUV, PythonLauncherPoetry)
+	}
+	if ix := raw.Index; len(ix.Exclude) > 0 || ix.Reason != "" {
+		if len(ix.Exclude) == 0 {
+			return nil, fmt.Errorf("%s: index: 'exclude' is required with 'reason' (globs of the files bgraph must not analyze)", name)
+		}
+		if strings.TrimSpace(ix.Reason) == "" {
+			return nil, fmt.Errorf("%s: index: 'reason' is required (excluding files narrows the selection: say why no test depends on their analysis)", name)
+		}
+		f.Index.Reason = ix.Reason
+		for _, g := range ix.Exclude {
+			if strings.TrimSpace(g) == "" {
+				return nil, fmt.Errorf("%s: index.exclude: empty glob", name)
+			}
+			if g == "**" || g == "**/*" {
+				return nil, fmt.Errorf("%s: index.exclude: %q excludes the whole repository", name, g)
+			}
+			p, err := glob.Compile(g)
+			if err != nil {
+				return nil, fmt.Errorf("%s: index.exclude: %w", name, err)
+			}
+			if p.Match(FileName) {
+				return nil, fmt.Errorf("%s: index.exclude: %q matches %s itself", name, g, FileName)
+			}
+			f.Index.Exclude = append(f.Index.Exclude, p)
+			f.Index.RawExclude = append(f.Index.RawExclude, g)
+		}
+	}
+	var err error
+	if f.RunnerArgs, err = parseRunnerTable(name, "runner_args", raw.RunnerArgs, false); err != nil {
+		return nil, err
+	}
+	if f.RunnerEnv, err = parseRunnerTable(name, "runner_env", raw.RunnerEnv, true); err != nil {
+		return nil, err
+	}
+	if f.RunnerLauncher, err = parseRunnerLauncherTable(name, raw.RunnerLauncher); err != nil {
+		return nil, err
 	}
 	dl := raw.DynamicLayer
 	for _, e := range dl.Ecosystems {
@@ -437,14 +809,29 @@ func Parse(name string, data []byte) (*File, error) {
 	if strings.ContainsRune(dl.Go, 0) || dl.Go != strings.TrimSpace(dl.Go) {
 		return nil, fmt.Errorf("%s: dynamic_layer.go: invalid executable %q", name, dl.Go)
 	}
-	f.Dynamic.Python, f.Dynamic.Node, f.Dynamic.Ruby, f.Dynamic.PHP, f.Dynamic.Go, f.Dynamic.TrustNativeEnv = dl.Python, dl.Node, dl.Ruby,
-		dl.PHP, dl.Go, dl.TrustNativeEnv
+	if strings.ContainsRune(dl.Cargo, 0) || dl.Cargo != strings.TrimSpace(dl.Cargo) {
+		return nil, fmt.Errorf("%s: dynamic_layer.cargo: invalid executable %q", name, dl.Cargo)
+	}
+	if strings.ContainsRune(dl.Dart, 0) || dl.Dart != strings.TrimSpace(dl.Dart) {
+		return nil, fmt.Errorf("%s: dynamic_layer.dart: invalid executable %q", name, dl.Dart)
+	}
+	if strings.ContainsRune(dl.Flutter, 0) || dl.Flutter != strings.TrimSpace(dl.Flutter) {
+		return nil, fmt.Errorf("%s: dynamic_layer.flutter: invalid executable %q", name, dl.Flutter)
+	}
+	if strings.ContainsRune(dl.Elixir, 0) || dl.Elixir != strings.TrimSpace(dl.Elixir) {
+		return nil, fmt.Errorf("%s: dynamic_layer.elixir: invalid executable %q", name, dl.Elixir)
+	}
+	f.Dynamic.Python, f.Dynamic.Node, f.Dynamic.Ruby, f.Dynamic.PHP, f.Dynamic.Go, f.Dynamic.Cargo, f.Dynamic.Dart, f.Dynamic.Flutter,
+		f.Dynamic.Elixir, f.Dynamic.TrustNativeEnv = dl.Python, dl.Node, dl.Ruby, dl.PHP, dl.Go, dl.Cargo, dl.Dart, dl.Flutter, dl.Elixir, dl.TrustNativeEnv
 	switch lv := raw.Lockfile.Level; lv {
 	case "", LockL0, LockL1, LockL2:
 		f.Lockfile.Level = lv
 	default:
 		return nil, fmt.Errorf("%s: lockfile.level: %q is not a level (L0, L1 or L2)", name, lv)
 	}
+	f.Precision.SemanticNoop = raw.Precision.SemanticNoop
+	f.Precision.IgnoreLineShifts = raw.Precision.IgnoreLineShifts
+	f.Precision.BarrelNarrowing = raw.Precision.BarrelNarrowing
 	return f, nil
 }
 

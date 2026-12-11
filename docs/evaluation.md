@@ -43,6 +43,26 @@ Pinned repositories per ecosystem. One bug (an operator or literal mutation) is 
 a commit R; the whole suite runs; every unit that turns red must be in bgraph's selection for the mutated change. Mutants
 that do not compile or time out are excluded. Red units are confirmed by a rerun.
 
+#### sbt and Mill (Scala)
+
+`bgraph-eval t2 --ecosystem scala` runs the JVM oracle on the sbt and Mill repositories of
+`evalkit/manifest/t2-scala.json`, natively on Linux (the `verify` CI). Mutants are the C-family operator flips applied to
+non-test Scala and Java source, with a Scala tokenizer (nested comments, triple-quoted and interpolated strings, character
+literals and backquoted names are single tokens). An operator glued to another operator character is skipped because it is
+part of a longer Scala operator such as `===`. Files that define macros are skipped too.
+
+The suite is `sbt -batch test`, or `<project>/test` for each listed target. For Mill it is the listed targets joined with
+`+`, `__.test` by default. Verdicts are per test, read from the JUnit XML reports:
+
+- sbt 1: `<project>/target/test-reports`
+- sbt 2: `target/out/<platform>/<scala>/<project>/test-reports`
+- Mill: `out/<module>/<test module>/testForked.dest/test-report.xml`
+
+Each report is mapped to bgraph's sbt subproject or Mill module unit. The two baseline runs exclude pre-broken and flaky
+tests one by one rather than whole modules, and a unit is red for a mutant only when one of its other tests fails. A report
+that no unit owns, such as a Mill `Cross[...]` module, becomes an `unmapped:` unit. Only a whole-build selection covers
+such a unit, so a red one counts as a miss.
+
 ### Native-tool and provider checks
 
 bgraph reads build definitions as text and never runs the build tool during selection. Its reading is checked against
@@ -77,6 +97,31 @@ oracles that never come from the collector: mutation (the whole suite on each mu
 records made once or fresh at each parent, an equality assertion on commits without a widened unit, and verification of
 every narrowed commit by running the removed units.
 
+#### Rust and Dart dynamic layers
+
+The Rust (per test function) and Dart/Flutter (per test file) layers are evaluated with `bgraph-eval rustdyn` and
+`bgraph-eval dartdyn`, built to run on CI runners with the real toolchains (Rust stable with `llvm-tools-preview`; Dart
+stable; Flutter stable). The repositories are in `evalkit/manifest/t2-rust-dyn.json` and `t2-dart-dyn.json`
+(bytes and semver; petitparser and the Flutter package provider).
+
+- **Hybrid mutation (`t2`).** The static T2 oracle of the same manifest comes first (`bgraph-eval t2 --ecosystem
+  rust|dart`; Dart with `"image": "native"`, which runs `dart test` or, for a package that depends on the Flutter SDK,
+  `flutter test` on the host instead of in Docker). In its own clone at R, the layer records once; then, for every killed
+  mutant, the selection R→M is made with the layer off and on. Dart's unit is the test file, which is also the oracle's
+  unit: a violation is a red file the static selection runs and the hybrid selection drops. Rust's layer filters test
+  functions inside a Cargo target, so each red lib, bin or integration-test target is rerun alone on the mutated tree
+  (and once at R, whose failures are excluded): a violation is a red target dropped by the hybrid selection, or a failing
+  function of a filtered target that it does not keep. A red target without a failing function (a crashed test binary)
+  that the layer filtered is rerun on the mutated tree with the hybrid filter: still red means the selection catches the
+  mutant; a passing or compile-only filtered run is a violation. The report also counts the removed test
+  functions or files, the filtered and compile-only targets, and why the layer was skipped. `--shard K/N` splits the
+  killed mutants (each shard records on its own); `--render --from` merges the shards' `t2.json`. The command exits 3 on a
+  violation.
+- **Guard rate (`guard`).** Over the 300 first-parent commits ending at R, the selection parent→commit with the layer on
+  and no records: accepted (every guard passed, the layer stopped at "no records"), refused (the reasons grouped by
+  prefix: full selection, widening, file status or mode, build script, declarations outside function bodies,
+  `// @dart=` or `coverage:ignore` comments, non-source files…), or inactive (no narrowable unit selected).
+
 ### Lockfile differential check
 
 A lockfile format is enabled at [level L1](lockfiles.md) only after this check: for sampled lockfile commits of real
@@ -102,7 +147,7 @@ suites run in a Linux arm64 container. Median selection is selected units / all 
 | Ruby | 117 (dev 61, holdout 56); all 836 fetched tasks: 0 violations | 0 | 2 % (holdout 4 %) | 1.000 | 2.6 % (holdout 5.6 %) |
 | Swift | 10 (holdout) | 0 | 40 % | 0.977 | 50 % over the 6 non-full tasks |
 | C and C++ | 86 (holdout) | 0 | 15 % | 1.000 | 4.1 % over the 73 non-full tasks |
-| Dart / Flutter | 274 (dev 185, holdout 89) | 0 (31 oracle artefacts, hand-classified) | 6 % (holdout 3 %) | 0.850 (holdout 0.849) | 1.1 % (holdout 3.4 %) |
+| Dart / Flutter | 274 (dev 185, holdout 89) | 0 (31 oracle artefacts, hand-classified) | 6 % (holdout 3 %) | 0.852 (holdout 0.849) | 1.1 % (holdout 3.4 %) |
 
 Swift's holdout covers six Longtail-SWE repositories. Four tasks widened to the full suite because they changed a global
 input. In the dev set, 13 of 16 tasks could be evaluated. One upstream repository was unavailable, one task used
@@ -157,6 +202,25 @@ Notes per ecosystem:
   imports under `lib/` were found to resolve against the library's `package:` URI (`..` stops at `lib/`); both readings
   now count.
 
+#### Dart export and host-input checks
+
+A focused Dart 3.14.1 run used five suites around nested library exports. Three valid leaf edits selected one, one
+and two suites, respectively, down from four each. The selector included every suite that failed on the native
+runner. A return type error in an unused leaf made all four importing suites fail to load, including one using a
+`show` import. The selector kept all four. Separate probes exercised interpolated identifiers, reflection through an
+external package, and file reads from a `package:test` hybrid isolate.
+
+The paired T1 rerun evaluated 274 tasks, with the same 31 oracle artefacts and 17 full selections as the baseline.
+The median selected fraction was 0.852 overall and 0.849 on holdout in both runs. Two tasks selected more tests
+because existing C/C++ scan uncertainty reached Flutter host dependencies. The T2 rerun confirmed 27 killed mutants
+across petitparser, dart-lang/core and melos with zero violations. The native Dart runner discovered all 65 bgraph
+units in the seven package runs.
+
+Flutter fixtures check integration-only selection for conventional native files. The fixtures retain widget tests
+that read those files, Gradle tests, and the enclosing app's integration tests when a native build can consume files
+in a nested package. Flutter 3.44.0 command setup and device routing were checked against the tool source.
+[Flutter test command](https://github.com/flutter/flutter/blob/3.44.0/packages/flutter_tools/lib/src/commands/test.dart#L876-L905)
+
 ### T2 mutation summary
 
 | Ecosystem | Repositories | Killed mutants | Violations | Median selection |
@@ -172,6 +236,9 @@ Notes per ecosystem:
 | Swift | swift-argument-parser, swift-collections, swift-numerics | 14 | 0 | 1.000 / 1.000 / 1.000 |
 | C and C++ | fmt, Catch2 (CTest), FriBidi (Meson) | 11 | 0 | 0.750 / 1.000 / 1.000 |
 | Dart | petitparser, dart-lang/core (characters, fixnum, os_detect, platform), melos (pub workspace) | 74 | 0 | 1.000 / 0.028 / 0.871 |
+| Elixir (CI) | decimal, jason, nimble_parsec, plug, credo | 83 | 0 | 1.000 on all five |
+| Zig (CI) | mecha, zig-clap, zig-yaml | 60 | 0 | 1.000 / 1.000 / 1.000 |
+| Scala (CI) | scalachess (sbt 2), twitter/util (sbt 1), os-lib (Mill) | 50 | 0 | 1.000 / 0.818 / full build |
 
 On Node, Vitest's and Jest's own `--changed` selection was a subset of bgraph's on every non-full mutant. The Go set
 found one real miss during development (a test that builds and runs a command of the same module); test literals naming
@@ -212,6 +279,20 @@ mutated copy, so a mutant breaks `dart test` itself.
 | C and C++ | Linux arm64 configured 37 project instances at 26 revisions. The 29 nonempty suites (22 CTest, 7 Meson) were covered by whole-project units at the correct build roots. Eight registered no tests. Separate literal fixtures matched both named tests and both direct source links for each backend. |
 | Dart | 3 repositories, 7 packages: the test files `dart test` loads in a whole run are exactly bgraph's units (66 of 66, none missing, none extra); a `@TestOn('browser')` file skipped on the VM is the one explained extra seen in a probe |
 | Node | Vitest / Jest `--changed` ⊆ bgraph on every non-full T2 mutant. Comparison with general code-graph tools: [Benchmarks](benchmarks.md) |
+
+#### Ruby Cucumber and constant autoloading
+
+- The capped Ruby T1 regression scored 117 tasks across seven repositories, with 115 graph or scoped selections, two full
+  selections (`global_input`) and zero violations. Two more tasks had no oracle. Explicit scenario paths from two Jekyll
+  tasks both passed the Cucumber T1 check. Opaque profile paths require a separate native discovery check.
+- Jekyll's conventional discovery matched all 28 native Cucumber 9.2.1 feature files. Aruba's default profile matched all
+  102 native Cucumber 12.0.1 feature files through the generated whole-suite command. A conventional nested feature ran
+  through the generated filtered command and loaded its step from a sibling directory. A separate native Cucumber fixture
+  selected all failures from six shared-support mutations. A Jekyll permalink mutation failed four feature files out of 28,
+  all covered by the shared-support selection.
+- With opt-in `[[ruby_autoload]]`, six Zeitwerk 2.8.3 method mutations each failed one of six Minitest files and selected exactly
+  that file. The six declared names matched Zeitwerk's native constant paths. A method rename selected all six. A Rails 8.1
+  service mutation selected the single failing test in a two-test native application.
 
 ### Replay
 
@@ -323,3 +404,138 @@ manifest's `resolutions` and `.yarnrc.yml` catalogs (Berry), dependencies added 
 - Some ecosystems' holdout sets are small; the rule-of-three bounds above are wide.
 - Selectivity is low where code computes what it loads (Python, some Node repositories). That is the sound outcome; the
   [dynamic layer](dynamic-layer.md) and `bgraph.toml` declarations are the ways to narrow it.
+
+## CI evaluation
+
+Real-repository runs for ecosystems added after the local evaluations (first Elixir and Zig) happen on GitHub Actions, not on a
+developer machine: `.github/workflows/verify-eval.yml` runs on a push to the `verify` branch or by hand (inputs: ecosystems,
+shards per repository, repository filter). A `plan` job turns `evalkit/manifest/t2-<eco>.json` into one job per repository and
+shard; each job clones the repository at its pinned R, installs the toolchain the manifest's `toolchain` map pins, and runs
+`bgraph-eval t2 --ecosystem <eco> --repos <repo> --shard K/N --run-tests --budget 200m`. A `report` job merges the shards with
+`bgraph-eval t2-merge` and writes the step summary. It fails when a mutant the full suite kills is missed by bgraph's selection
+(exit 1) or when a repository has no evidence (an error, or no killed mutant; exit 3).
+
+Sharding: every shard generates the same seeded mutant list and keeps the mutants whose index i satisfies i mod N = K-1, aiming
+at ceil(`mutants`/N) killed ones, so the shards partition one mutant set and their oracles concatenate. The workflow header lists
+the steps to plug in another ecosystem.
+
+The default ecosystem list is `elixir,zig,scala,rust-dyn,dart-dyn`. `scala` is the JVM oracle on sbt and Mill builds (repos with eco
+`jvm` and a `runner`; their `jdk` and `runner` fields feed the toolchain setup). A `<base>-dyn` name runs one unsharded job
+per repository of `t2-<base>-dyn.json`: the static oracle of that manifest, then `bgraph-eval <base>dyn t2` (hybrid T2 of the
+dynamic layer; exit 3 when it drops a test the full suite turned red) and `<base>dyn guard` (guard rate over the 300
+first-parent commits ending at R). The report job merges the static results of every job with `t2-merge` and the hybrid ones
+with `<base>dyn t2 --render`, and fails on a violation from either.
+
+### Elixir T2
+
+One-token mutations (`==`/`!=`, `===`/`!==`, `<`/`>=`, `>`/`<=`, `&&`/`||`, `and`/`or`, `+`/`-`, `true`/`false`) are seeded into
+the `.ex` files of the listed Mix projects (not `test/`, `deps/`, `_build/`, `config/` or `priv/`). A code mask skips comments,
+strings and charlists with their interpolations, heredocs, sigils, quoted atoms and char literals; operators must be
+whitespace-delimited, as `mix format` writes binary operators. `mix deps.get` and `mix compile` run once at R (`MIX_ENV=test`);
+a mutant that fails `mix compile` is nocompile. The whole suite runs with
+`elixir -r <formatter> -S mix test --formatter ExUnit.CLIFormatter --formatter BgraphEval.Formatter`, where the formatter
+(`internal/evalkit/t2_exunit_formatter.exs`) writes one line per finished test, module and suite. The unit is the test file
+(bgraph's Mix unit ID); it is red when one of its tests fails or its module's `setup_all` fails, and a red unit counts only when
+a second whole-suite run reproduces it. Two baseline runs exclude test files already red or flaky at R.
+
+### Zig T2
+
+The same operators except `===`/`!==` and `&&`/`||` (in Zig `||` merges error sets) are seeded into `.zig` files outside
+`build.zig`, test blocks and `test/`, `tests/`, `example(s)/`, `bench(mark)(s)/` and cache directories. Comments, string and char
+literals and `\` multiline strings are masked. `zig build --fetch` runs once at R. The oracle's unit is a test step: every step
+in the manifest's `steps` (default: every step whose name starts with `test` in `zig build -l`) runs alone with
+`zig build <step> --summary none`. A `file.zig:L:C: error:` makes the mutant nocompile; Zig analyses only the code a test
+reaches, so a bug in unreferenced code survives. Steps aggregate (`test` usually depends on the narrower steps), so a mutant
+is missed only when none of its red steps is run by the selection: a selected zig-build unit listing the step, or a
+whole-project unit (`zig build test`) when `test` is red.
+
+### CI results
+
+Run [47891260988](https://github.com/qxbao/bgraph/actions/runs/47891260988) (48 shards, the longest 2 h), with the Rust
+dynamic-layer jobs rerun in [47966658019](https://github.com/qxbao/bgraph/actions/runs/47966658019) after the harness fixes
+below. Static T2:
+
+| Repository | Ecosystem | Killed | Violations | Median selection |
+|---|---|---:|---:|---:|
+| ericmj/decimal | Elixir | 20 | 0 | 1.000 |
+| michalmuskala/jason | Elixir | 20 | 0 | 1.000 |
+| dashbitco/nimble_parsec | Elixir | 16 | 0 | 1.000 |
+| elixir-plug/plug | Elixir | 19 | 0 | 1.000 |
+| rrrene/credo | Elixir | 8 | 0 | 1.000 |
+| Hejsil/mecha | Zig | 20 | 0 | 1.000 |
+| Hejsil/zig-clap | Zig | 20 | 0 | 1.000 |
+| kubkon/zig-yaml | Zig | 20 | 0 | 1.000 |
+| lichess-org/scalachess | Scala (sbt 2) | 17 | 0 | 1.000 |
+| twitter/util | Scala (sbt 1) | 20 | 0 | 0.818 |
+| com-lihaoyi/os-lib | Scala (Mill) | 13 | 0 | full build on every mutant |
+| tokio-rs/bytes | Rust | 15 | 0 | 1.000 |
+| dtolnay/semver | Rust | 15 | 0 | 1.000 |
+| petitparser/dart-petitparser | Dart | 30 | 0 | 1.000 |
+| rrousselGit/provider | Flutter | 24 | 0 | 0.950 |
+
+The Elixir and Zig repositories are single Mix projects or single `build.zig` builds whose test files reach most of the
+library, so the static selection is the whole suite; in plug that is also because `Plug.Builder` calls plugs through dynamic
+dispatch (`mod.call(conn, opts)`), which widens to the project.
+
+Dynamic layers (hybrid T2 and guard rate; the layer is off by default):
+
+| Repository | Records usable | Mutants narrowed | Removed | Layer skipped | Violations | Guard accepts |
+|---|---|---:|---:|---:|---:|---:|
+| tokio-rs/bytes | 1,093 of 1,094 | 5 of 15 | 5,335 test functions | 10 | **0** | 15 % |
+| dtolnay/semver | 38 of 39 | 12 of 15 | 241 test functions | 3 | **0** | 10 % |
+| petitparser/dart-petitparser | 17 of 18 | 15 of 30 | 185 test files | 14 | **0** | 28 % |
+| rrousselGit/provider | 17 of 18 | 5 of 24 | 80 test files | 19 | **0** | 22 % |
+
+Where the layer runs it removes nearly everything (a bytes mutant keeps 4 of 1,080 test functions). It is skipped on a change
+outside an eligible concrete function body: Rust generics, signatures, `const fn` and macros; Dart declarations, constants and
+fields, and in provider every library file that uses `part`/`part of`.
+
+Fixed along the way: both Rust repositories leave `Cargo.lock` untracked, which made every record unusable; an untracked
+lockfile's digest is now part of the environment fingerprint and `bgraph record` creates one with `cargo generate-lockfile`
+when none exists ([dynamic layer](dynamic-layer.md)). In the harness: libtest prints a `#[should_panic]` test as
+`name - should panic`, which no filter names; a red target with no named failing function (a crashed test binary) is now
+rerun with the hybrid filter on the mutated tree, and it was red in every case (bytes, semver). Timed-out runners are killed
+with their process group (a Mill launcher's JVMs kept the output pipes open for hours).
+
+#### Node T2 on CI
+
+Run [48031201573](https://github.com/qxbao/bgraph/actions/runs/48031201573) (`-f ecosystems=node`, 4 shards per repository,
+`evalkit/manifest/t2-node.json`):
+
+| Repository | Killed | Violations | Median selection |
+|---|---:|---:|---:|
+| colinhacks/zod | 20 | 0 | 0.300 |
+| honojs/hono | 24 | 0 | 0.056 |
+| iamkun/dayjs | 23 | 0 | 0.032 |
+| toss/es-toolkit | 37 | 0 | 0.142 |
+
+The first CI run found 12 missed mutants, all of one kind: tests that bundle the library through esbuild's API from an entry
+or a `stdin` import computed at run time (zod's `treeshake` and `polyfill-collision` tests, es-toolkit's
+`benchmarks/bundle-size` specs). A file importing a bundler now depends on every file of the repository
+([`dynamic_import`](architecture.md)), except the modules of runner configs; es-toolkit's median rose from 0.015 to 0.142
+because its 104 bundle-size specs are selected on every change.
+
+### Lockfile replay
+
+`bgraph-eval lock` (`evalkit/manifest/t2-lock-<eco>.json`, family `lock-<eco>` of the CI workflow) replays real history: for
+every first-parent commit C that changed a lockfile it selects P→C. A selection holding every unit is safe as is. Otherwise,
+where an oracle exists (Node, Python), the dependencies are installed at P and at C, every package whose installed copy
+differs is poisoned (each of its source files throws on load) and the whole suite runs at C: a test red under the poison
+and green without it loads changed dependency code and must be selected (a second clean run sets flaky files aside).
+Ecosystems without an oracle are replayed statically: the selection, its widenings, and a parse of each changed lockfile
+that also reports packages no project reaches (a change to them alone would select nothing).
+
+| Repository | Lockfile | Commits | Selects all | Oracle run | Static only | Violations |
+|---|---|---:|---:|---:|---:|---:|
+| toss/es-toolkit | yarn.lock (Berry) | 24 | 20 | 4 | 0 | 0 |
+| pallets/flask | uv.lock | 15 | 15 | 0 | 0 | 0 |
+| python-poetry/poetry | poetry.lock | 24 | 24 | 0 | 0 | 0 |
+| rails/rails | Gemfile.lock | 60 | 0 | 0 | 60 | 0 graph problems |
+| mastodon/mastodon | Gemfile.lock | 60 | 60 | 0 | 0 | 0 graph problems |
+| bitwarden/server | packages.lock.json | 60 | 4 | 0 | 56 | 0 graph problems |
+| elixir-lsp/elixir-ls | mix.lock | 60 | 60 | 0 | 0 | 0 graph problems |
+| firezone/firezone | mix.lock | 60 | 0 | 0 | 60 | 0 graph problems |
+
+bitwarden/server narrows most (one NuGet lockfile per project: a dependency bump selects that project's tests, 1 to 3 of
+91 units); its only empty selection deletes a test project. The static rows check the parsers, not what the tests load:
+a test loading a package outside its project's closure is not caught without an oracle.

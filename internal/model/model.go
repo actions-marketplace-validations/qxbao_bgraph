@@ -67,6 +67,9 @@ const (
 	ReasonRuleRejected    = "rule_rejected"  // an affects="none" rule matched a file that is a graph node: ignored (warning only, no widening)
 	// ReasonDynamicSkipped (warnings only): the dynamic layer is enabled but did not narrow this selection; Detail says why.
 	ReasonDynamicSkipped = "dynamic_skipped"
+	// ReasonSchemaContractWidened: a polyglot schema/contract spec (.proto, OpenAPI, .graphql, SQL migration)
+	// failed to parse, contained a dynamic/unresolved contract reference, or changed an unmatched contract symbol.
+	ReasonSchemaContractWidened = "schema_contract_widened"
 )
 
 // Widening records one widening. Path is the file that caused it; Scope is the widened scope (package/project directory; empty when Tier=full).
@@ -86,6 +89,9 @@ type Widening struct {
 	// Seeds are graph nodes the selector walks backwards from, besides the changed files (lockfile levels L1/L2: the files of
 	// a project whose dependency closure changed, or the virtual node of a changed package).
 	Seeds []string `json:"-"`
+	// OrphanFallback marks the widening of an Unresolved with WidenOrphan: the selector widens its scope (to Eco's units) only
+	// when the Unresolved's file has no dependents in the graph; otherwise it is handled through the seed like any Unresolved.
+	OrphanFallback bool `json:"-"`
 }
 
 // Role is the role of a file.
@@ -150,6 +156,18 @@ const (
 	ImportDartString  ImportKind = "dart_string"  // a string literal that may name a file or directory
 	ImportDartLoad    ImportKind = "dart_load"    // Isolate.spawnUri / loadUri: code loaded at run time
 	ImportDartProcess ImportKind = "dart_process" // Process.run / runSync / start, TestProcess.start
+	// Elixir (internal/scan/elixir documents Spec, Suffix and Dynamic for each kind).
+	ImportElixirAlias    ImportKind = "ex_alias"    // alias Foo.Bar / alias Foo.{A, B}
+	ImportElixirImport   ImportKind = "ex_import"   // import Foo.Bar
+	ImportElixirRequire  ImportKind = "ex_require"  // require Foo.Bar
+	ImportElixirUse      ImportKind = "ex_use"      // use Foo.Bar (macro expansion)
+	ImportElixirRef      ImportKind = "ex_ref"      // qualified module call/struct/@behaviour/@impl/defdelegate
+	ImportElixirResource ImportKind = "ex_resource" // @external_resource / Code.require_file / Code.eval_file
+	ImportElixirDynamic  ImportKind = "ex_dynamic"  // dynamic Module.concat / apply(var, ...) / Code.eval_string
+	// Zig (internal/scan/zig documents Spec, Suffix and Dynamic for each kind).
+	ImportZigImport   ImportKind = "zig_import"   // @import("..."): Suffix "std", "file", or "module" (Dynamic=true for non-literal)
+	ImportZigEmbed    ImportKind = "zig_embed"    // @embedFile("...")
+	ImportZigCInclude ImportKind = "zig_cinclude" // @cInclude("...") inside @cImport({...})
 )
 
 // ImportRef is a reference found in the source text.
@@ -173,6 +191,89 @@ type ScanResult struct {
 	Rust *RustScan `json:"rust,omitempty"`
 	// Go is set by the Go scanner only (.go files) on a certain result; the imports are in Imports (Kind import, Spec = import path).
 	Go *GoScan `json:"go,omitempty"`
+	// Dart is the optional namespace information extracted from a Dart file.
+	Dart *DartScan `json:"dart,omitempty"`
+	// JVM is set by the JVM source scanner (.scala, .sc, .groovy files).
+	JVM *JVMScan `json:"jvm,omitempty"`
+	// Elixir is set by the Elixir scanner (.ex/.exs files).
+	Elixir *ElixirScan `json:"elixir,omitempty"`
+	// Zig is set by the Zig scanner (.zig files).
+	Zig *ZigScan `json:"zig,omitempty"`
+	// JS is set by the JS/TS scanner when the file contains static import bindings or pure barrel re-exports.
+	JS *JSScan `json:"js,omitempty"`
+}
+
+// JSScan holds JS/TS export-barrel and named-import binding metadata extracted by the JS/TS scanner.
+type JSScan struct {
+	// PureBarrel is true when every top-level statement in the file is a static named re-export
+	// (`export { ... } from '...'` or `export type { ... } from '...'`), with no local executable statements,
+	// no side-effect imports, no `export *`, and no dynamic/require/mock calls.
+	PureBarrel bool `json:"pure_barrel,omitempty"`
+	// ReExports lists every named re-export in a PureBarrel file.
+	ReExports []JSReExport `json:"re_exports,omitempty"`
+	// Bindings lists per-statement static import/re-export binding requests (`import { A, B as C } from '...'`,
+	// `import type { T } from '...'`, `import * as ns from '...'`, side-effect `import '...'`, etc.).
+	Bindings []JSImportBinding `json:"bindings,omitempty"`
+}
+
+// JSReExport is one named re-export specifier inside a pure export barrel (`export { Local as Exported } from 'Spec'`).
+type JSReExport struct {
+	Exported string `json:"exported"`
+	Local    string `json:"local"`
+	Spec     string `json:"spec"`
+	TypeOnly bool   `json:"type_only,omitempty"`
+	Line     int    `json:"line,omitempty"`
+}
+
+// JSImportBinding describes the imported binding names of one static import or re-export statement.
+type JSImportBinding struct {
+	Spec     string   `json:"spec"`
+	Names    []string `json:"names,omitempty"`
+	TypeOnly bool     `json:"type_only,omitempty"`
+	Opaque   bool     `json:"opaque,omitempty"`
+	Line     int      `json:"line,omitempty"`
+}
+
+// JVMScan holds the package declarations, declared type names, path-like string literals and Spock test flag
+// extracted from a .scala, .sc or .groovy source file.
+type JVMScan struct {
+	Packages  []string `json:"packages,omitempty"`
+	Types     []string `json:"types,omitempty"`
+	Strings   []string `json:"strings,omitempty"`
+	SpockSpec bool     `json:"spock_spec,omitempty"`
+}
+
+// ElixirScan holds the module definitions and protocol implementations of an Elixir file.
+type ElixirScan struct {
+	Modules []string     `json:"modules,omitempty"`
+	Impls   []ElixirImpl `json:"impls,omitempty"`
+}
+
+// ElixirImpl records one `defimpl Protocol, for: Target` declaration.
+type ElixirImpl struct {
+	Protocol string `json:"protocol"`
+	For      string `json:"for,omitempty"`
+}
+
+// ZigScan holds Zig-specific lexical facts besides imports/embeds/cIncludes.
+type ZigScan struct {
+	HasTests   bool     `json:"has_tests,omitempty"`
+	HasCImport bool     `json:"has_cimport,omitempty"`
+	TestNames  []string `json:"test_names,omitempty"`
+}
+
+// DartScan describes the syntactic subset used for narrowing through re-exports.
+type DartScan struct {
+	Words      []string     `json:"words,omitempty"`      // sorted identifiers, including those in interpolation
+	Standalone []string     `json:"standalone,omitempty"` // names of independent declarations with known syntax and types
+	Exports    []DartExport `json:"exports,omitempty"`    // directives of a library consisting entirely of exports
+}
+
+// DartExport is one unconditional export with at most one show or hide clause.
+type DartExport struct {
+	URI   string   `json:"uri"`
+	Names []string `json:"names,omitempty"`
+	Hide  bool     `json:"hide,omitempty"`
 }
 
 // GoScan is what the Go scanner extracts from one .go file besides its imports.
@@ -246,6 +347,8 @@ const (
 	EdgeMock        EdgeKind = "mock"
 	// EdgeSymlink: From is a path that reads To through a symbolic link (a file link, or a file under a directory link).
 	EdgeSymlink EdgeKind = "symlink"
+	// EdgeContract: From depends on To through a polyglot schema/contract bridge (.proto, OpenAPI, .graphql, SQL).
+	EdgeContract EdgeKind = "contract"
 )
 
 // Provenance is where an edge came from.
@@ -296,6 +399,12 @@ type Unresolved struct {
 	// trigger. For computed loads in ecosystems whose test files are only loaded by the runner (a Ruby `require name`): such a
 	// file is run on its own when it changes, and a computed load is assumed not to load it.
 	SkipTests bool `json:"skip_tests,omitempty"`
+	// WidenOrphan: when File is a config/manifest that nothing in the graph depends on (and no test unit holds), a trigger widens
+	// to Eco's test units within ScopeDir instead of only seeding File, whose walk would reach no test. For a broken config whose
+	// dependents the ecosystem cannot know (a Whole unit's computed test set). Other Unresolveds never widen this way.
+	WidenOrphan bool `json:"widen_orphan,omitempty"`
+	// Eco is the ecosystem that reported the Unresolved; set with WidenOrphan to restrict that widening to its test units.
+	Eco string `json:"eco,omitempty"`
 }
 
 // TestUnit is a unit a test runner can run on its own (docs/architecture.md).
@@ -349,7 +458,13 @@ type SelectedTest struct {
 	// ClassFilter: the JVM class layer narrowed the unit (docs/dynamic-layer.md §9): the unit is still built, but only the test classes
 	// in Classes run (none when Classes is empty).
 	ClassFilter bool     `json:"class_filter,omitempty"`
-	Classes     []string `json:"classes,omitempty"` // binary names of the top-level test classes to run (with ClassFilter)
+	Classes     []string `json:"classes,omitempty"`     // binary names of the top-level test classes to run (with ClassFilter)
+	Launcher    string   `json:"launcher,omitempty"`    // resolved runner variant/launcher (e.g. "nextest" for cargo, "uv"/"poetry" for python)
+	RunnerArgs  []string `json:"runner_args,omitempty"` // resolved [runner_args] / Options.RunnerArgs for this unit
+	RunnerEnv   []string `json:"runner_env,omitempty"`  // resolved [runner_env] / Options.RunnerEnv (KEY=VALUE) for this unit
+	// Flaky: durable audit history recorded both pass and fail on an identical git tree (or a runner <flakyFailure>);
+	// the unit is never omitted from selection.
+	Flaky bool `json:"flaky,omitempty"`
 }
 
 // NarrowedTest is a widened unit the dynamic layer removed from the selection (docs/dynamic-layer.md §6).
@@ -360,9 +475,19 @@ type NarrowedTest struct {
 	Reason   string    `json:"reason"`
 }
 
+// CachedTest is a precise test unit elided by the opt-in TASTING verifying-trace result cache.
+type CachedTest struct {
+	Unit        string    `json:"unit"`
+	Fingerprint string    `json:"fingerprint"`
+	Recorded    time.Time `json:"recorded"`
+	DurationMs  int64     `json:"duration_ms,omitempty"`
+	Reason      string    `json:"reason"`
+}
+
 // Selection is the selection result (its JSON form is documented in docs/cli.md).
 type Selection struct {
 	Scope     Tier           `json:"scope"`
+	Order     string         `json:"order,omitempty"`
 	Base      string         `json:"base,omitempty"`
 	Head      string         `json:"head,omitempty"`
 	Changed   []string       `json:"changed"`
@@ -371,6 +496,13 @@ type Selection struct {
 	Warnings  []Widening     `json:"warnings,omitempty"` // do not change the scope (case_mismatch, rule_rejected...)
 	AlwaysRun []string       `json:"always_run,omitempty"`
 	// Narrowed: widened units removed by the dynamic layer (docs/dynamic-layer.md); they are not in Tests.
-	Narrowed   []NarrowedTest `json:"narrowed,omitempty"`
-	IndexStats map[string]int `json:"index_stats,omitempty"`
+	Narrowed []NarrowedTest `json:"narrowed,omitempty"`
+	// NoopFiles: changed source/test files skipped as proven comment/formatting-only semantic no-ops.
+	NoopFiles []string `json:"noop_files,omitempty"`
+	// CachedPassed: precise units elided by the opt-in TASTING verifying-trace result cache; they are not in Tests.
+	CachedPassed []CachedTest   `json:"cached_passed,omitempty"`
+	Notes        []string       `json:"notes,omitempty"`
+	IndexStats   map[string]int `json:"index_stats,omitempty"`
+	// ConfigStripCoverage carries bgraph.toml [options] strip_coverage to runner.Commands without altering JSON output.
+	ConfigStripCoverage bool `json:"-"`
 }

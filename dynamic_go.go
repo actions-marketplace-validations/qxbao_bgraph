@@ -105,6 +105,7 @@ func (ix *Index) applyGoTests(ctx context.Context, in selector.Input, res select
 			tainted[t.Unit] = true
 		}
 	}
+	recs = rekey(recs, ix.selectedKeys(in.Rules, sel.Tests), func(string) string { return env }) // runner arguments (runnerargs.go)
 	return godyn.Narrow(sel, godyn.Params{Env: env, Records: recs, Base: in.BaseTree, Head: in.HeadTree, UnitEco: res.UnitEco,
 		Changed: changed, Tainted: tainted})
 }
@@ -162,7 +163,7 @@ func (ix *Index) recordGo(ctx context.Context, opt RecordOptions, rf *rules.File
 	if len(units) == 0 {
 		return nil, nil, nil
 	}
-	if why := godyn.CheckFlags(opt.BuildArgs, godyn.GOFLAGS(opt.Env)); why != "" {
+	if why := godyn.CheckFlags(opt.buildArgs(), godyn.GOFLAGS(opt.runEnv())); why != "" {
 		return nil, nil, fmt.Errorf("go: %s", why)
 	}
 	// The build and the test processes get opt.Env: the probe and the fingerprint see the same environment.
@@ -170,9 +171,24 @@ func (ix *Index) recordGo(ctx context.Context, opt RecordOptions, rf *rules.File
 	if err != nil {
 		return nil, nil, err
 	}
-	env := godyn.Fingerprint(probe, opt.BuildArgs, opt.Env)
+	// Runner arguments are mixed in as a key (runnerargs.go), like the selection does: the base fingerprint stays the plain one.
+	env := mixEnv(godyn.Fingerprint(probe, opt.BuildArgs, opt.Env), opt.runnerKey)
+	// Resume: the test functions whose stored record is still current are not run again (their record stays in the store).
+	var current map[string]bool
+	if opt.Resume {
+		current = godyn.Current(ix.resumeRecords(opt, godyn.Eco), env, wt)
+	}
 	ropt := godyn.RunOptions{Go: exe, Probe: probe, Root: ix.repo.Root, TmpDir: ix.tmpDir(), Timeout: opt.Timeout, Jobs: opt.Jobs,
-		Env: opt.Env, BuildArgs: opt.BuildArgs, Keep: func(unit, sub string) bool { return keep(unit) || keep(sub) }}
+		Env: opt.runEnv(), BuildArgs: opt.buildArgs(), TestArgs: opt.runnerTest, Keep: func(unit, sub string) bool {
+			if !keep(unit) && !keep(sub) {
+				return false
+			}
+			if current[sub] {
+				sum.Reused++ // Keep is called once per listed function, from one goroutine
+				return false
+			}
+			return true
+		}}
 	if ropt.Jobs <= 0 {
 		ropt.Jobs = godyn.DefaultJobs()
 	}
@@ -202,7 +218,10 @@ func (ix *Index) recordGo(ctx context.Context, opt RecordOptions, rf *rules.File
 		}
 	}
 	pkgs, outs, err := godyn.Collect(ctx, ropt, units)
-	if err != nil {
+	// Cancelled while the functions ran: the records of the functions that finished are kept (and stored by Record), so that a
+	// later run with Resume does not run them again.
+	partial := err != nil && ctx.Err() != nil && len(outs) > 0
+	if err != nil && !partial {
 		return nil, nil, err
 	}
 	var recs []dynamic.Record
@@ -219,7 +238,7 @@ func (ix *Index) recordGo(ctx context.Context, opt RecordOptions, rf *rules.File
 			sum.Warnings = append(sum.Warnings, p.Unit.ID+": "+p.Err+" (no record: the package will not be narrowed)")
 			continue
 		}
-		if !recorded[p.Unit.ID] && !keep(p.Unit.ID) {
+		if !recorded[p.Unit.ID] && (partial || !keep(p.Unit.ID)) {
 			continue
 		}
 		r := godyn.ListRecordOf(p, wt, env, head, now, data(p.Unit))
@@ -228,5 +247,5 @@ func (ix *Index) recordGo(ctx context.Context, opt RecordOptions, rf *rules.File
 		}
 		recs = append(recs, r)
 	}
-	return recs, skipped, nil
+	return recs, skipped, err
 }

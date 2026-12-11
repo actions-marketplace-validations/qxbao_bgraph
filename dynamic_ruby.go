@@ -8,6 +8,7 @@ import (
 
 	"github.com/qxbao/bgraph/internal/dynamic"
 	"github.com/qxbao/bgraph/internal/dynamic/rbdyn"
+	"github.com/qxbao/bgraph/internal/eco/ruby"
 	"github.com/qxbao/bgraph/internal/model"
 	"github.com/qxbao/bgraph/internal/rules"
 	"github.com/qxbao/bgraph/internal/selector"
@@ -90,6 +91,7 @@ func (ix *Index) applyRubyMethods(ctx context.Context, in selector.Input, res se
 	if why != "" {
 		return rubySkip(sel, res.UnitEco, why)
 	}
+	recs = rekey(recs, ix.selectedKeys(in.Rules, sel.Tests), func(string) string { return env }) // runner arguments (runnerargs.go)
 	return rbdyn.Narrow(sel, rbdyn.Params{Env: env, Records: recs, Base: in.BaseTree, UnitEco: res.UnitEco, Changed: changed})
 }
 
@@ -128,6 +130,10 @@ func (ix *Index) recordRuby(ctx context.Context, opt RecordOptions, rf *rules.Fi
 			skipped = append(skipped, u.ID+": whole-project unit (test files unknown)")
 			continue
 		}
+		if u.Runner == ruby.RunnerCucumber {
+			skipped = append(skipped, u.ID+": Cucumber is handled by static selection")
+			continue
+		}
 		todo = append(todo, rbdyn.Unit{ID: u.ID, Project: u.Project, Runner: u.Runner, Config: u.Config})
 	}
 	if len(todo) == 0 {
@@ -145,8 +151,23 @@ func (ix *Index) recordRuby(ctx context.Context, opt RecordOptions, rf *rules.Fi
 	if err != nil {
 		return nil, skipped, fmt.Errorf("ruby environment fingerprint: %w", err)
 	}
-	sum.Units += len(todo)
+	env = mixEnv(env, opt.runnerKey)
 	sum.Env = env
+	if opt.Resume {
+		current := resumable(opt, wt, dynamic.Current(ix.resumeRecords(opt, rbdyn.Eco), rbdyn.Eco, env, rbdyn.CollectorID, wt))
+		var kept []rbdyn.Unit
+		for _, u := range todo {
+			if _, ok := current[u.ID]; ok {
+				sum.Reused++
+				continue
+			}
+			kept = append(kept, u)
+		}
+		todo = kept
+		if len(todo) == 0 {
+			return nil, skipped, nil
+		}
+	}
 	jobs := opt.Jobs
 	if jobs <= 0 {
 		jobs = rbdyn.DefaultJobs()
@@ -155,19 +176,22 @@ func (ix *Index) recordRuby(ctx context.Context, opt RecordOptions, rf *rules.Fi
 	for _, u := range todo {
 		byID[u.ID] = u
 	}
-	ropt := rbdyn.RunOptions{Ruby: exe, Root: ix.repo.Root, TmpDir: ix.tmpDir(), Timeout: opt.Timeout, Jobs: jobs, Env: opt.Env}
+	ropt := rbdyn.RunOptions{Ruby: exe, Root: ix.repo.Root, TmpDir: ix.tmpDir(), Timeout: opt.Timeout, Jobs: jobs, Env: opt.runEnv(),
+		Args: opt.runnerArgs}
 	if opt.Progress != nil {
 		ropt.Progress = func(done, total int, o rbdyn.Outcome) {
 			opt.Progress(done, total, rbdyn.RecordOf(o, byID[o.Unit], wt, ix.repo.Root, env, head, now), o.Elapsed, o.Tail)
 		}
 	}
 	outs, err := rbdyn.Collect(ctx, ropt, todo)
-	if err != nil {
+	partial := err != nil && ctx.Err() != nil && len(outs) > 0
+	if err != nil && !partial {
 		return nil, skipped, err
 	}
+	sum.Units += len(outs)
 	recs := make([]dynamic.Record, 0, len(outs))
-	for i, o := range outs {
-		recs = append(recs, rbdyn.RecordOf(o, todo[i], wt, ix.repo.Root, env, head, now))
+	for _, o := range outs {
+		recs = append(recs, rbdyn.RecordOf(o, byID[o.Unit], wt, ix.repo.Root, env, head, now))
 	}
-	return recs, skipped, nil
+	return recs, skipped, err
 }

@@ -23,8 +23,10 @@ type Repo struct {
 	// does not start a `git cat-file` process once the targets are known. Set it before the first use.
 	LinkCache LinkCache
 
-	spawns atomic.Int64
-	cat    catFile
+	spawns    atomic.Int64
+	cat       catFile
+	gitDir    string
+	commonDir string
 }
 
 // LinkCache stores symbolic-link targets by blob OID (blobs are content-addressed: an entry never goes stale).
@@ -41,16 +43,39 @@ func Open(ctx context.Context, dir string) (*Repo, error) {
 	}
 	r := &Repo{Root: abs}
 	r.cat.r = r
-	out, err := r.run(ctx, "rev-parse", "--show-toplevel")
+	out, err := r.run(ctx, "rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir")
 	if err != nil {
 		return nil, err
 	}
-	top := strings.TrimRight(string(out), "\r\n")
+	lines := strings.Split(strings.TrimRight(string(out), "\r\n"), "\n")
+	top := ""
+	if len(lines) > 0 {
+		top = strings.TrimRight(lines[0], "\r")
+	}
 	if top == "" {
 		return nil, fmt.Errorf("gitx: %s has no working directory (bare repo?)", dir)
 	}
 	r.Root = filepath.Clean(filepath.FromSlash(top))
+	if len(lines) > 1 {
+		r.gitDir = resolveGitPath(abs, strings.TrimRight(lines[1], "\r"))
+	}
+	if len(lines) > 2 {
+		r.commonDir = resolveGitPath(abs, strings.TrimRight(lines[2], "\r"))
+	} else {
+		r.commonDir = r.gitDir
+	}
 	return r, nil
+}
+
+func resolveGitPath(baseDir, raw string) string {
+	p := filepath.FromSlash(strings.TrimSpace(raw))
+	if p == "" {
+		return ""
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(baseDir, p)
+	}
+	return filepath.Clean(p)
 }
 
 // Close stops the cat-file process if any. Safe to call multiple times.
@@ -110,6 +135,20 @@ func (r *Repo) RevParse(ctx context.Context, rev string) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// HeadUnborn reports whether HEAD names a branch with no commit yet (a new repository): `git rev-parse -q --verify HEAD`
+// exits 1 without output. Any other failure (a corrupt repository, git missing) is an error, not an unborn HEAD.
+func (r *Repo) HeadUnborn(ctx context.Context) (bool, error) {
+	_, se, err := r.runRaw(ctx, "rev-parse", "-q", "--verify", "HEAD")
+	if err == nil {
+		return false, nil
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ee.ExitCode() == 1 && len(bytes.TrimSpace(se)) == 0 {
+		return true, nil
+	}
+	return false, err
 }
 
 // MergeBase returns the merge-base of a and b; an error if there is none.

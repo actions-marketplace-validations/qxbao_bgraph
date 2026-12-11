@@ -43,6 +43,7 @@ type RunOptions struct {
 	Jobs    int
 	Trust   bool     // trust_native_env
 	Env     []string // extra environment (KEY=VALUE); not fingerprinted
+	Args    []string // runner arguments (bgraph.toml [runner_args]) for each unit's runner command (Args)
 	// Progress is called after each unit (serialized).
 	Progress func(done, total int, o Outcome)
 }
@@ -59,6 +60,7 @@ type Outcome struct {
 }
 
 // Collect runs every unit in its own runner invocation with the collector and returns the outcomes in unit order.
+// When ctx is done while units run, the error is ctx's and the outcomes are those of the runs that finished before cancellation.
 func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]Outcome, error) {
 	root, err := filepath.EvalSymlinks(opt.Root)
 	if err != nil {
@@ -79,6 +81,7 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]Outcome, erro
 	}
 	jobs := max(1, opt.Jobs)
 	out := make([]Outcome, len(units))
+	finished := make([]bool, len(units))
 	var mu sync.Mutex
 	done := 0
 	idx := make(chan int)
@@ -88,11 +91,16 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]Outcome, erro
 		go func() {
 			defer wg.Done()
 			for i := range idx {
+				if ctx.Err() != nil {
+					continue
+				}
 				o := runUnit(ctx, opt, filepath.Join(dir, strconv.Itoa(i)), units[i])
 				mu.Lock()
 				out[i] = o
+				// A run that ends after ctx is done may have been killed by the cancellation: do not store it as finished.
+				finished[i] = ctx.Err() == nil
 				done++
-				if opt.Progress != nil {
+				if opt.Progress != nil && finished[i] { // a run cut short by cancellation is not reported (it is not stored)
 					opt.Progress(done, len(units), o)
 				}
 				mu.Unlock()
@@ -103,11 +111,26 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]Outcome, erro
 		if ctx.Err() != nil {
 			break
 		}
-		idx <- i
+		select {
+		case idx <- i:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
+		}
 	}
 	close(idx)
 	wg.Wait()
-	return out, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		var kept []Outcome
+		for i, o := range out {
+			if finished[i] {
+				kept = append(kept, o)
+			}
+		}
+		return kept, err
+	}
+	return out, nil
 }
 
 // runnerPackage is the npm package whose bin runs each runner.
@@ -170,14 +193,18 @@ func versionAtLeast(v string, major, minor int) bool {
 }
 
 // Args returns the arguments after the node executable that run unit u alone (docs/dynamic-layer.md §8.1). bin is the runner's JS
-// entry point and version its package version (unused for node-test). file is the unit's file relative to the project.
-func Args(runner, bin, version, file string) ([]string, error) {
+// entry point and version its package version (unused for node-test). file is the unit's file relative to the project. extra are
+// runner arguments (bgraph.toml [runner_args]): right after the file operand and before bgraph's own flags, so that an option
+// taking a value or a list (jest's --selectProjects) cannot take the operand, and bgraph's flags, given last, keep their values;
+// node --test takes them before the file, node's own options having to precede it.
+func Args(runner, bin, version, file string, extra ...string) ([]string, error) {
 	if strings.HasPrefix(file, "-") {
 		file = "./" + file
 	}
 	switch runner {
 	case "vitest":
-		a := []string{bin, "run", file, "--coverage.enabled=false", "--reporter=dot"}
+		a := append([]string{bin, "run", file}, extra...)
+		a = append(a, "--coverage.enabled=false", "--reporter=dot")
 		if versionAtLeast(version, 4, 1) {
 			a = append(a, "--update=none")
 		}
@@ -189,11 +216,12 @@ func Args(runner, bin, version, file string) ([]string, error) {
 		}
 		return a, nil
 	case "jest":
-		return []string{bin, "--runTestsByPath", file, "-i", "--ci", "--no-cache", "--no-watchman", "--coverage=false"}, nil
+		a := append([]string{bin, "--runTestsByPath", file}, extra...)
+		return append(a, "-i", "--ci", "--no-cache", "--no-watchman", "--coverage=false"), nil
 	case "mocha", "ava":
-		return []string{bin, file}, nil
+		return append([]string{bin, file}, extra...), nil
 	case "node-test":
-		return []string{"--test", file}, nil
+		return append(append([]string{"--test"}, extra...), file), nil
 	}
 	return nil, fmt.Errorf("runner %s is not supported by the Node collector", runner)
 }
@@ -229,7 +257,7 @@ func runUnit(ctx context.Context, opt RunOptions, dir string, u Unit) (o Outcome
 		}
 		file = r
 	}
-	args, err := Args(u.Runner, bin, version, file)
+	args, err := Args(u.Runner, bin, version, file, opt.Args...)
 	if err != nil {
 		o.Err = err.Error()
 		return o
@@ -251,38 +279,36 @@ func runUnit(ctx context.Context, opt RunOptions, dir string, u Unit) (o Outcome
 		}
 	}
 	env := environ(opt.Env, token)
-	cmd := exec.Command(opt.Node, args...)
+	rctx, cancel := context.WithTimeout(ctx, opt.Timeout)
+	defer cancel()
+	cmd := exec.CommandContext(rctx, opt.Node, args...)
 	cmd.Dir = projDir
 	cmd.Env = env
 	var buf tailBuffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf
-	if err := cmd.Start(); err != nil {
-		o.Err = err.Error()
-		return o
-	}
-	wait := make(chan error, 1)
-	go func() { wait <- cmd.Wait() }()
-	timer := time.NewTimer(opt.Timeout)
-	defer timer.Stop()
-	select {
-	case err = <-wait:
-	case <-timer.C:
-		o.TimedOut = true
-		killTree(cmd)
-		<-wait
-	case <-ctx.Done():
-		killTree(cmd)
-		<-wait
+	setProcessGroup(cmd)
+	cmd.Cancel = func() error { return killTree(cmd) }
+	cmd.WaitDelay = waitDelay
+	err = cmd.Run()
+	// The runner exited (or was killed): processes it left behind in its group (a helper still holding stdout, a watcher)
+	// are killed so that none outlives the unit or writes to its log directory while Analyze reads it.
+	reapGroup(cmd)
+	o.Tail = buf.String()
+	if ctx.Err() != nil {
 		o.Err = ctx.Err().Error()
 		return o
 	}
-	o.Tail = buf.String()
-	if o.TimedOut {
+	// exec.ErrWaitDelay: the runner exited successfully but a child kept its stdout or stderr open past WaitDelay; the
+	// unit's own run is over and passed.
+	exitedOK := err == nil || errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success()
+	// Timed out only when the run did not end on its own: a unit that exits just before its deadline is not.
+	if rctx.Err() == context.DeadlineExceeded && !exitedOK {
+		o.TimedOut = true
 		return o
 	}
 	var ee *exec.ExitError
 	switch {
-	case err == nil:
+	case exitedOK:
 		o.Exit = 0
 	case errors.As(err, &ee) && ee.Exited():
 		o.Exit = ee.ExitCode()
@@ -321,16 +347,8 @@ func environ(extra []string, token string) []string {
 	return append(env, "NODE_OPTIONS="+nodeOpts+token)
 }
 
-func killTree(cmd *exec.Cmd) {
-	if cmd.Process == nil {
-		return
-	}
-	if runtime.GOOS == "windows" {
-		exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
-		return
-	}
-	cmd.Process.Kill()
-}
+// waitDelay bounds how long a unit run waits, once the runner exited, for children that keep its stdout or stderr open.
+var waitDelay = 10 * time.Second
 
 // tailBuffer keeps the last 4 KiB written.
 type tailBuffer struct {

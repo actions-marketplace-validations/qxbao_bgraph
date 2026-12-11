@@ -64,11 +64,13 @@ type Resolver struct {
 	effs   map[string]*effEntry
 	errs   map[string]error
 	cfgIdx map[string][]string
+	exts   map[Extend]bool // tsconfig extends relations met while loading configs
 }
 
 // New creates a resolver over tree t.
 func New(t tree.Tree, opt Options) *Resolver {
-	return &Resolver{t: t, opt: opt, pkgs: map[string]*pkgEntry{}, effs: map[string]*effEntry{}, errs: map[string]error{}}
+	return &Resolver{t: t, opt: opt, pkgs: map[string]*pkgEntry{}, effs: map[string]*effEntry{}, errs: map[string]error{},
+		exts: map[Extend]bool{}}
 }
 
 var exts = []string{".ts", ".tsx", ".d.ts", ".mts", ".d.mts", ".cts", ".d.cts", ".js", ".jsx", ".mjs", ".cjs", ".json", ".node", ".vue", ".svelte"}
@@ -683,7 +685,7 @@ func (a *acc) declared(from, name string) bool {
 	}
 	for d := dirOf(from); ; d = path.Dir(d) {
 		pj, _ := a.pkg(d)
-		if pj != nil && (pj.HasDep(name) || pj.HasDep(types)) {
+		if pj != nil && (pj.HasDep(name) || pj.HasDep(types) || (name == "bun" && pj.HasDep("bun-types"))) {
 			return true
 		}
 		if d == "." {
@@ -762,7 +764,7 @@ func (r *Resolver) ResolvePattern(from, spec, suffix string) Result {
 	if spec == "" {
 		return Result{Class: ClassUnknown, Detail: "dynamic specifier without static prefix"}
 	}
-	if strings.HasPrefix(spec, "node:") {
+	if strings.HasPrefix(spec, "node:") || strings.HasPrefix(spec, "bun:") {
 		return Result{Class: ClassBuiltin}
 	}
 	a := newAcc(r)

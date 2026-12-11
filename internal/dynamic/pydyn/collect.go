@@ -45,6 +45,8 @@ type RunOptions struct {
 	TrustNative bool
 	// Env: extra environment variables (KEY=VALUE) for the unit processes. PYTHONPATH entries go after the plugin directory.
 	Env []string
+	// Args: runner arguments (bgraph.toml [runner_args]) appended to each unit's pytest or Django command (Argv).
+	Args []string
 	// Progress is called after each unit (from the collecting goroutine, serialized).
 	Progress func(done, total int, o Outcome)
 }
@@ -63,6 +65,7 @@ type Outcome struct {
 }
 
 // Collect runs every unit in its own process with the collector plugin and returns the outcomes in unit order.
+// When ctx is done while units run, the error is ctx's and the outcomes are those of the runs that finished before cancellation.
 func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]Outcome, error) {
 	dir, err := os.MkdirTemp(opt.TmpDir, "bgraph-record-")
 	if err != nil {
@@ -87,6 +90,7 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]Outcome, erro
 		opt.Timeout = 10 * time.Minute
 	}
 	out := make([]Outcome, len(units))
+	finished := make([]bool, len(units))
 	var mu sync.Mutex
 	done := 0
 	idx := make(chan int)
@@ -96,11 +100,16 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]Outcome, erro
 		go func() {
 			defer wg.Done()
 			for i := range idx {
+				if ctx.Err() != nil {
+					continue
+				}
 				o := runUnit(ctx, opt, plug, filepath.Join(dir, fmt.Sprintf("out-%d.json", i)), units[i])
 				mu.Lock()
 				out[i] = o
+				// A run that ends after ctx is done may have been killed by the cancellation: do not store it as finished.
+				finished[i] = ctx.Err() == nil
 				done++
-				if opt.Progress != nil {
+				if opt.Progress != nil && finished[i] { // a run cut short by cancellation is not reported (it is not stored)
 					opt.Progress(done, len(units), o)
 				}
 				mu.Unlock()
@@ -111,16 +120,34 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]Outcome, erro
 		if ctx.Err() != nil {
 			break
 		}
-		idx <- i
+		select {
+		case idx <- i:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
+		}
 	}
 	close(idx)
 	wg.Wait()
-	return out, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		var kept []Outcome
+		for i, o := range out {
+			if finished[i] {
+				kept = append(kept, o)
+			}
+		}
+		return kept, err
+	}
+	return out, nil
 }
 
 // Argv returns the command (relative to the unit's project directory) that runs unit u with the collector: pytest with the
-// plugin, or the Django driver through the bootstrap script. plug is the plugin directory.
-func Argv(u Unit, plug string) []string {
+// plugin, or the Django driver through the bootstrap script. plug is the plugin directory. extra (runner arguments: -m "not slow",
+// --settings=...) go last, after the test operand: pytest's and Django's argparse take options anywhere, and an option with an
+// optional value (pytest-cov's --cov, Django's --parallel) placed before the operand would take it as its value. bgraph's own
+// options (-p bgraph_collect...) stay first, so an argument can add to them but not remove them.
+func Argv(u Unit, plug string, extra ...string) []string {
 	if u.Runner == "django" {
 		base := u.Project
 		args := []string{filepath.Join(plug, "bgraph_boot.py"), relFrom(u.Project, u.Config)}
@@ -130,7 +157,7 @@ func Argv(u Unit, plug string) []string {
 			base = path.Dir(u.Config)
 		}
 		label := strings.ReplaceAll(strings.TrimSuffix(relFrom(base, u.ID), ".py"), "/", ".")
-		return append(args, label)
+		return append(append(args, label), extra...)
 	}
 	args := []string{"-m", "pytest", "-p", "bgraph_collect", "-p", "no:cacheprovider", "-q"}
 	if u.Config != "" {
@@ -142,7 +169,7 @@ func Argv(u Unit, plug string) []string {
 	if strings.HasPrefix(f, "-") || strings.HasPrefix(f, "@") {
 		f = "./" + f
 	}
-	return append(args, f)
+	return append(append(args, f), extra...)
 }
 
 func runUnit(ctx context.Context, opt RunOptions, plug, outFile string, u Unit) (o Outcome) {
@@ -162,7 +189,7 @@ func runUnit(ctx context.Context, opt RunOptions, plug, outFile string, u Unit) 
 	}
 	rctx, cancel := context.WithTimeout(ctx, opt.Timeout)
 	defer cancel()
-	cmd := exec.CommandContext(rctx, opt.Python, Argv(u, plug)...)
+	cmd := exec.CommandContext(rctx, opt.Python, Argv(u, plug, opt.Args...)...)
 	cmd.Dir = filepath.Join(opt.Root, filepath.FromSlash(u.Project))
 	pp := plug
 	var extra []string

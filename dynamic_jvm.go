@@ -67,6 +67,7 @@ func (ix *Index) applyJVMClasses(ctx context.Context, in selector.Input, res sel
 	if err != nil {
 		return dynamic.Skip(sel, jvmdyn.Eco, "environment fingerprint: "+err.Error())
 	}
+	recs = rekey(recs, ix.selectedKeys(in.Rules, sel.Tests), func(string) string { return env }) // runner arguments (runnerargs.go)
 	return jvmdyn.Narrow(sel, jvmdyn.Params{Collector: collector, Env: env, Records: recs, Base: in.BaseTree, Head: in.HeadTree,
 		UnitEco: res.UnitEco})
 }
@@ -81,6 +82,10 @@ func (ix *Index) recordJVM(ctx context.Context, opt RecordOptions, rf *rules.Fil
 	for _, a := range an.Analyses {
 		for _, u := range a.Tests {
 			if u.Eco != jvm.Name {
+				continue
+			}
+			if u.Runner != jvm.RunnerMaven && u.Runner != jvm.RunnerGradle {
+				skipped = append(skipped, u.ID+": "+u.Runner+" unit (the JVM class layer records Maven and Gradle only)")
 				continue
 			}
 			bf, _ := jvm.ParseLaunchConfig(u.Config)
@@ -125,11 +130,18 @@ func (ix *Index) recordJVM(ctx context.Context, opt RecordOptions, rf *rules.Fil
 	if jobs <= 0 {
 		jobs = jvmdyn.DefaultJobs()
 	}
-	m := &jvmdyn.Mapper{Root: ix.repo.Root, Tree: wt, Index: jvmdyn.NewSourceIndex(wt), Trust: trust, SystemDirs: jvmdyn.DefaultSystemDirs()}
+	roots := jvmdyn.DefaultArtifactRoots(opt.runEnv())
+	for _, a := range opt.buildArgs() {
+		if v, ok := strings.CutPrefix(a, "-Dmaven.repo.local="); ok && strings.TrimSpace(v) != "" {
+			roots.M2 = strings.TrimSpace(v)
+		}
+	}
+	m := &jvmdyn.Mapper{Root: ix.repo.Root, Tree: wt, Index: jvmdyn.NewSourceIndex(wt), Trust: trust, SystemDirs: jvmdyn.DefaultSystemDirs(),
+		ArtifactRoots: &roots}
 	var recs []dynamic.Record
 	for _, b := range jvmdyn.Builds(units, all) {
 		ropt := jvmdyn.RunOptions{Root: ix.repo.Root, TmpDir: tmp, JavaHome: home, Agent: agent, Jobs: jobs, Timeout: opt.Timeout,
-			Env: opt.Env, BuildArgs: opt.BuildArgs}
+			Env: opt.runEnv(), BuildArgs: opt.buildArgs()}
 		o, err := jvmdyn.Run(ctx, ropt, b)
 		if o.LogDir != "" && !opt.KeepLogs {
 			defer removeAll(o.LogDir)

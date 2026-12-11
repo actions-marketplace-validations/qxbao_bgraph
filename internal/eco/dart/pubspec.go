@@ -43,6 +43,32 @@ type repo struct {
 	root    map[string]string   // member → its workspace root (direct parent workspace)
 }
 
+// localPackage proves that a package: name is the current package or an explicit in-tree path dependency.
+// A same-named package in the checkout can otherwise differ from the one that Pub actually loads.
+func (r *repo) localPackage(p *pkg, name string) bool {
+	if p == nil || name == "" {
+		return false
+	}
+	if p.name == name {
+		return true
+	}
+	if p.member || p.hasWsKey {
+		return false // other workspace members can override this name
+	}
+	sections := []any{p.overridden, p.raw["dependency_overrides"], p.raw["dev_dependencies"], p.raw["dependencies"]}
+	for _, section := range sections {
+		if specs, ok := section.(map[string]any); ok {
+			if spec, exists := specs[name]; exists {
+				details, _ := spec.(map[string]any)
+				depPath, _ := details["path"].(string)
+				dir, valid := resolveRel(p.dir, depPath)
+				return depPath != "" && valid && r.pkgs[dir] != nil && r.pkgs[dir].name == name
+			}
+		}
+	}
+	return false
+}
+
 // skipSegment: a directory whose pubspec files are tool caches or generated platform links, never packages of the repo.
 func skipSegment(seg string) bool {
 	return strings.HasPrefix(seg, ".") && seg != "." && seg != ".."
@@ -328,3 +354,18 @@ func changedKeys(a, b map[string]any) []string {
 
 // within reports whether p lies inside dir.
 func within(p, dir string) bool { return eco.Within(p, dir) }
+
+// PackageOf finds the package of repo-relative file f in t: the nearest enclosing directory with a pubspec.yaml. It reports
+// that directory and whether the package depends on an SDK package of the Flutter SDK; ok is false when no enclosing
+// pubspec.yaml exists or the nearest one does not parse.
+func PackageOf(t tree.Tree, f string) (dir string, flutter, ok bool) {
+	for d := path.Dir(f); ; d = path.Dir(d) {
+		if t.Has(path.Join(d, "pubspec.yaml")) {
+			p := parsePubspec(t, d)
+			return d, p.flutter, p.err == ""
+		}
+		if d == "." || d == "/" || d == "" {
+			return "", false, false
+		}
+	}
+}

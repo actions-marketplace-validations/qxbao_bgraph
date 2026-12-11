@@ -41,6 +41,7 @@ type RunOptions struct {
 	Jobs      int
 	Env       []string // extra KEY=VALUE for the go command and the test processes
 	BuildArgs []string // extra build arguments (-tags, -race...) of go list and go test -c
+	TestArgs  []string // extra test-binary arguments (-test.short...) of each test function's run
 	// Keep reports whether a test function (sub-unit ID "go:<dir>#<Name>") is recorded (nil: every one).
 	Keep func(unit, sub string) bool
 	// Progress is called after each test function (serialized).
@@ -418,7 +419,8 @@ func build(ctx context.Context, opt RunOptions, dir string, i int, p *Package) {
 
 // Collect builds every unit's test binary, lists its test functions, then runs each kept function alone in a process tree of
 // its own.
-// It returns the packages (in the order of units) and the outcomes of the functions (by package, then name).
+// It returns the packages (in the order of units) and the outcomes of the functions (by package, then name). When ctx is done
+// while the functions run, the error is ctx's and the outcomes are those of the runs that finished before.
 func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]*Package, []Outcome, error) {
 	if why := CheckFlags(opt.BuildArgs, GOFLAGS(opt.Env)); why != "" {
 		return nil, nil, errors.New(why)
@@ -464,6 +466,7 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]*Package, []O
 		}
 	}
 	outs := make([]Outcome, len(jobsList))
+	finished := make([]bool, len(jobsList))
 	var mu sync.Mutex
 	done := 0
 	parallel(ctx, jobs, len(jobsList), func(i int) {
@@ -474,15 +477,27 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]*Package, []O
 		mu.Lock()
 		defer mu.Unlock()
 		outs[i] = o
+		// A run that ends after ctx is done may have been killed by the cancellation: its outcome says nothing about the test.
+		finished[i] = ctx.Err() == nil
 		done++
 		if left[j.p]--; left[j.p] == 0 {
 			os.Remove(j.p.bin)
 		}
-		if opt.Progress != nil {
+		if opt.Progress != nil && finished[i] { // a run cut short by cancellation is not reported (it is not stored)
 			opt.Progress(done, len(jobsList), o)
 		}
 	})
-	return pkgs, outs, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		// Cancelled: hand back the outcomes of the runs that finished before, so that the caller can keep them.
+		var kept []Outcome
+		for i, o := range outs {
+			if finished[i] {
+				kept = append(kept, o)
+			}
+		}
+		return pkgs, kept, err
+	}
+	return pkgs, outs, nil
 }
 
 // parallel runs f(0..n-1) on jobs goroutines, stopping to hand out work when ctx is done.
@@ -575,8 +590,9 @@ func runFunc(ctx context.Context, opt RunOptions, covdata []string, spawn *spawn
 	}
 	rctx, cancel := context.WithTimeout(ctx, opt.Timeout+time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(rctx, p.bin, "-test.run=^"+name+"$", "-test.count=1", "-test.v=true", "-test.paniconexit0",
-		"-test.gocoverdir="+covDir, "-test.timeout="+opt.Timeout.String())
+	runArgs := append([]string{"-test.run=^" + name + "$", "-test.count=1", "-test.v=true", "-test.paniconexit0",
+		"-test.gocoverdir=" + covDir, "-test.timeout=" + opt.Timeout.String()}, opt.TestArgs...)
+	cmd := exec.CommandContext(rctx, p.bin, runArgs...)
 	cmd.Dir = opt.abs(p.Unit.Dir)
 	// As go test does: GOROOT/bin first on PATH (a test that runs "go" gets the same toolchain).
 	cmd.Env = append(withPathFirst(goEnv(opt.Env), filepath.Join(opt.Probe.Get("GOROOT"), "bin")), "GOCOVERDIR="+covDir)
