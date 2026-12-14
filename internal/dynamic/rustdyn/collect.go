@@ -230,6 +230,21 @@ func isPathPackageID(id string) bool {
 	return strings.HasPrefix(id, "path+") || strings.Contains(id, "(path+")
 }
 
+// fromFirstError drops cargo's progress lines before the first diagnostic, so a truncated message keeps the error.
+func fromFirstError(out string) string {
+	for i := 0; i < len(out); {
+		if line := out[i:]; strings.HasPrefix(line, "error:") || strings.HasPrefix(line, "error[") {
+			return line
+		}
+		next := strings.IndexByte(out[i:], '\n')
+		if next < 0 {
+			break
+		}
+		i += next + 1
+	}
+	return out
+}
+
 func buildTarget(ctx context.Context, opt RunOptions, targetDir, discardProfile string, tg *Target) {
 	t0 := time.Now()
 	defer func() { tg.Elapsed = time.Since(t0) }()
@@ -270,7 +285,7 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir, discardProfile 
 	cmd.Cancel = func() error { return killTree(cmd) }
 	cmd.WaitDelay = 10 * time.Second
 	if err := cmd.Run(); err != nil {
-		tg.Err = fmt.Sprintf("cargo test --no-run: %v %s", err, firstN(strings.TrimSpace(errb.String()+" "+out.String()), 600))
+		tg.Err = fmt.Sprintf("cargo test --no-run: %v %s", err, firstN(fromFirstError(strings.TrimSpace(errb.String()+" "+out.String())), 600))
 		return
 	}
 	arts, err := ParseCargoArtifacts(out.Bytes())

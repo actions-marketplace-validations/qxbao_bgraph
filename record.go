@@ -219,6 +219,21 @@ func recordEcos(opt RecordOptions, rf *rules.File, an *analyzed) ([]string, bool
 	return ecos, false, nil
 }
 
+// noUnitError explains a recording that produced nothing: the warnings and skips gathered on the way (a target that failed
+// to build, a test list that could not be trusted) are the real answer, and the summary carrying them is not printed on error.
+func noUnitError(sum RecordSummary) error {
+	why := slices.Concat(sum.Warnings, sum.Skipped)
+	if len(why) == 0 {
+		return errors.New("no test unit to record")
+	}
+	const show = 3
+	more := ""
+	if n := len(why) - show; n > 0 {
+		why, more = why[:show], fmt.Sprintf("\n(and %d more)", n)
+	}
+	return fmt.Errorf("no test unit to record:\n%s%s", strings.Join(why, "\n"), more)
+}
+
 // Record runs every test unit of the working tree in its own process (tree) with the collector of its ecosystem and stores the
 // records (docs/dynamic-layer.md §4, §8). It refuses a working tree that differs from HEAD unless AllowDirty. When ctx is
 // cancelled, the records of the units that finished before cancellation are stored before the error is returned.
@@ -353,7 +368,7 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 		if unavailable != nil {
 			return sum, unavailable // nothing else was recorded: the skip is the answer
 		}
-		return sum, errors.New("no test unit to record")
+		return sum, noUnitError(sum)
 	}
 	for _, r := range all {
 		sum.Recorded++
